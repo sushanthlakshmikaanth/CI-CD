@@ -1,0 +1,185 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# OIDC: request a token to assume the AWS deploy role. No stored AWS keys.
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  FUNCTION_NAME: resume-api
+  IMAGE_NAME: resume-api
+
+jobs:
+  test:
+    name: Test (gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: pip install -r app/requirements.txt pytest ruff httpx
+
+      - name: Lint
+        run: ruff check app/ tests/ --select=E,W,F
+
+      - name: Run tests
+        run: pytest tests/ -v
+
+  validate-terraform:
+    name: Terraform fmt + validate (gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: fmt
+        run: terraform -chdir=infra fmt -check -recursive
+
+      - name: validate
+        run: |
+          terraform -chdir=infra init -backend=false -input=false
+          terraform -chdir=infra validate
+
+  build-and-deploy:
+    name: Build, deploy to staging, smoke test, promote to live
+    needs: [test, validate-terraform]
+    # Only deploys once AWS is wired up: requires the AWS_DEPLOY_ROLE_ARN repo
+    # variable. Without it the job is skipped (not failed), so the test +
+    # terraform gates still run green on a repo that isn't connected to an account.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    # Serialize deploys: never let two main pushes race update-function-code /
+    # publish-version / update-alias on the same function. Queue behind an
+    # in-progress deploy rather than cancelling it mid-flight.
+    concurrency:
+      group: deploy-${{ github.workflow }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image (idempotent on re-run)
+        run: |
+          IMAGE="${{ steps.login-ecr.outputs.registry }}/$IMAGE_NAME:${{ github.sha }}"
+          # ECR repo is IMMUTABLE: re-pushing an existing SHA tag errors. Skip the
+          # build/push if this commit's image is already in the registry, so a
+          # re-run (e.g. after a flaky smoke test) proceeds straight to deploy.
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "Image $IMAGE already present; skipping build/push."
+          else
+            docker build --build-arg COMMIT_SHA=${{ github.sha }} -t "$IMAGE" .
+            docker push "$IMAGE"
+          fi
+
+      - name: Update function code
+        run: |
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --image-uri ${{ steps.login-ecr.outputs.registry }}/$IMAGE_NAME:${{ github.sha }}
+
+      - name: Wait for update to settle
+        run: aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+
+      - name: Set COMMIT_SHA env var on the function
+        run: |
+          aws lambda update-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --environment "Variables={COMMIT_SHA=${{ github.sha }}}"
+          aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+
+      - name: Publish version
+        id: publish
+        run: |
+          VERSION=$(aws lambda publish-version \
+            --function-name "$FUNCTION_NAME" \
+            --query 'Version' --output text)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Point staging alias at the new version
+        run: |
+          aws lambda update-alias \
+            --function-name "$FUNCTION_NAME" \
+            --name staging \
+            --function-version ${{ steps.publish.outputs.version }}
+
+      - name: Smoke test (staging) — gates promotion
+        run: |
+          STAGING_URL=$(aws lambda get-function-url-config \
+            --function-name "$FUNCTION_NAME" \
+            --qualifier staging \
+            --query 'FunctionUrl' --output text)
+          STAGING_URL=${STAGING_URL%/}
+
+          # Retry: a freshly-pointed alias can briefly lag or cold-start, so a
+          # single curl is flaky. Poll /health until it reports THIS commit's SHA.
+          SHA=""
+          for attempt in $(seq 1 10); do
+            RESPONSE=$(curl -fsS --max-time 10 "$STAGING_URL/health" || true)
+            SHA=$(echo "$RESPONSE" | jq -r '.commit_sha // empty')
+            echo "attempt $attempt: $RESPONSE"
+            [ "$SHA" = "${{ github.sha }}" ] && break
+            sleep 6
+          done
+          if [ "$SHA" != "${{ github.sha }}" ]; then
+            echo "Smoke test FAILED: expected ${{ github.sha }}, got '${SHA:-<none>}'"
+            exit 1
+          fi
+
+          # /quote must also serve (catches a broken second endpoint).
+          QUOTE=$(curl -fsS --max-time 10 "$STAGING_URL/quote")
+          echo "quote: $QUOTE"
+          echo "$QUOTE" | jq -e '.quote and .author' >/dev/null \
+            || { echo "Smoke test FAILED: /quote malformed"; exit 1; }
+          echo "Smoke test PASSED"
+
+      - name: Promote to live (only if smoke test passed)
+        run: |
+          aws lambda update-alias \
+            --function-name "$FUNCTION_NAME" \
+            --name live \
+            --function-version ${{ steps.publish.outputs.version }}
+
+      - name: Verify live after promotion
+        run: |
+          LIVE_URL=$(aws lambda get-function-url-config \
+            --function-name "$FUNCTION_NAME" \
+            --qualifier live \
+            --query 'FunctionUrl' --output text)
+          LIVE_URL=${LIVE_URL%/}
+
+          SHA=""
+          for attempt in $(seq 1 10); do
+            RESPONSE=$(curl -fsS --max-time 10 "$LIVE_URL/health" || true)
+            SHA=$(echo "$RESPONSE" | jq -r '.commit_sha // empty')
+            echo "attempt $attempt: $RESPONSE"
+            [ "$SHA" = "${{ github.sha }}" ] && break
+            sleep 6
+          done
+          if [ "$SHA" != "${{ github.sha }}" ]; then
+            echo "Live verification FAILED: expected ${{ github.sha }}, got '${SHA:-<none>}'"
+            exit 1
+          fi
+          curl -fsS --max-time 10 "$LIVE_URL/quote" >/dev/null \
+            || { echo "Live verification FAILED: /quote unreachable"; exit 1; }
+          echo "Live verification PASSED"
