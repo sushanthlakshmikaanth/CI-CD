@@ -4,7 +4,7 @@
 # Base image already contains the Lambda Runtime Interface Client; the CMD is
 # the handler path "<module>.<callable>" -> app/main.py exposes `handler`.
 
-FROM public.ecr.aws/lambda/python:3.11
+FROM public.ecr.aws/lambda/python:3.14
 
 # Commit SHA baked at build time: passed by GitHub Actions as --build-arg.
 ARG COMMIT_SHA=unknown
